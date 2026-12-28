@@ -196,6 +196,9 @@ Two stages per session:
   - `sync.lock` — advisory lock held for the duration of a `runSync`
   - `science-export.lock` — advisory lock held while the science export writes
     (separate from sync.lock on purpose; see science-export module notes)
+  - `*.lock.sqlite` — persistent SQLite files used only for the brief
+    acquisition and stale-lock recovery transaction. Keep each path stable
+    so concurrent processes lock the same file.
   - `claude_science_export/` — the exported claude-science session tree
     (derived cache; not env-namespaced — it mirrors the local DB verbatim)
   - `wm.log` — append-only activity log (TUI + cron sync)

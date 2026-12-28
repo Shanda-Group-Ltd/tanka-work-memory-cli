@@ -256,17 +256,21 @@ if (cmd === 'migrate') {
 
 if (cmd === 'sync') {
   try {
-    // `sync [proj]` accepts a local project id or a remoteProjectId; resolve to
-    // the remoteProjectId that runSync's select-mode limiter expects.
-    let remoteProjectId = argv[1];
-    if (remoteProjectId) {
-      remoteProjectId = resolveProjectId(
-        loadConfig(),
-        loadCredentials()?.env ?? DEFAULT_TANKA_ENV,
-        remoteProjectId,
-      );
+    // Local project aliases belong to select mode. In all mode the project
+    // column in `projects` displays the remote id from the cwd mapping.
+    let remoteProjectId = argv[1]?.trim();
+    if (remoteProjectId !== undefined) {
+      if (!remoteProjectId) throw new Error('project id cannot be empty');
+      const config = loadConfig();
+      if (config.mode !== 'all') {
+        remoteProjectId = resolveProjectId(
+          config,
+          loadCredentials()?.env ?? DEFAULT_TANKA_ENV,
+          remoteProjectId,
+        );
+      }
     }
-    const result = await runSync(remoteProjectId ? { remoteProjectId } : {});
+    const result = await runSync({ remoteProjectId });
     console.log(
       `sync: ${result.uploaded} uploaded, ${result.failed} failed, ${result.skipped} up-to-date, ${result.cleaned} cleaned`,
     );

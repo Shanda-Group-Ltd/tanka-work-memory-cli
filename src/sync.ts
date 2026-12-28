@@ -12,7 +12,7 @@
  * have never synced (no mapping yet) are treated as "new" and get a namespace
  * after their remote project is lazily created.
  */
-import { existsSync, utimesSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 
 import type { AxiosInstance } from 'axios';
@@ -33,8 +33,9 @@ import {
   projectsForEnv,
   type TankaEnv,
 } from './config/config';
-import { scienceExportDir, scienceExportLockPath } from './config/paths';
+import { scienceExportDir } from './config/paths';
 import {
+  loadProjectMap,
   lookupRemoteProjectId,
   pruneProjectMap,
   recordProjectMapping,
@@ -42,6 +43,7 @@ import {
 import {
   buildSidecarSnapshot,
   dropProjectManifest,
+  getUploadRecord,
   loadManifest,
   pruneManifest,
   reconcileManifest,
@@ -54,13 +56,17 @@ import {
   type ClaudeRootSource,
   claudeRootCandidates,
   discoverAllSessions,
+  discoverCodexSessions,
   discoverSessionsForProject,
+  foldPath,
+  isScienceCwd,
   type SessionRef,
   syntheticCwdFor,
 } from './discovery/sessions';
 import { log } from './log';
 import { acquireScienceExportLock, acquireSyncLock } from './sync-lock';
 import {
+  prepareTranscript,
   TokenExpiredError,
   type UploadOutcome,
   type UploadProgress,
@@ -90,7 +96,7 @@ export interface SyncResult {
 }
 
 export interface SyncOptions {
-  /** select mode: limit to this remoteProjectId (matches the manifest namespace). */
+  /** Limit to this remote project, including all of its mapped cwds in all mode. */
   remoteProjectId?: string;
   /** all mode: limit to this cwd. */
   cwd?: string;
@@ -160,22 +166,6 @@ async function refreshScienceExport(
     if (!existsSync(join(dir, 'orgs')) && !existsSync(outDir)) return;
     const lock = acquireScienceExportLock();
     if (!lock) return; // another export mid-write; it covers this refresh
-    // Heartbeat: the lock machinery steals any lock older than STALE_MS by
-    // mtime alone, even from a LIVE holder — a first-time export of a huge
-    // dataset running past that would get its staging wiped by a second
-    // writer. Touching the file keeps its mtime fresh, so stealers fall into
-    // the "read the pid, it's alive, don't steal" branch instead.
-    const heartbeat = setInterval(
-      () => {
-        try {
-          const now = new Date();
-          utimesSync(scienceExportLockPath(), now, now);
-        } catch {
-          /* lock gone (stolen/cleaned) — nothing to keep alive */
-        }
-      },
-      5 * 60 * 1000,
-    );
     try {
       const s = await runScienceExport({ scienceDir: dir, outDir });
       for (const w of s.warnings) log('warn', 'sync', `science-export: ${w}`);
@@ -192,7 +182,6 @@ async function refreshScienceExport(
         );
       }
     } finally {
-      clearInterval(heartbeat);
       lock.release();
     }
   } catch (e: unknown) {
@@ -273,7 +262,8 @@ function buildSyncItems(
         path: ref.path,
         cwd: ref.cwd,
         mtimeMs: Math.round(ref.mtimeMs),
-        sizeBytes: ref.sizeBytes,
+        // The backend receives JSONL. The manifest tracks the local file size.
+        sizeBytes: f.sizeBytes,
         meta: baseMeta,
         fileId: f.fileId,
         objectStorageUri: f.url,
@@ -540,12 +530,27 @@ async function runSyncLocked(opts: SyncOptions): Promise<SyncResult> {
   };
   let manifest = loadManifest(env);
 
+  // A broken header may not tell us which project it belongs to. Report the
+  // failure once per sweep and defer Codex pruning until a complete scan.
+  const incompleteAgents = new Set<string>();
+  let codexRefs: SessionRef[] | undefined;
+  const getCodexRefs = (): SessionRef[] => {
+    codexRefs ??= discoverCodexSessions((message) => {
+      incompleteAgents.add('codex');
+      result.failed += 1;
+      result.errors.push(message);
+      log('error', 'sync', message);
+    });
+    return codexRefs;
+  };
+
   const pruneScope = (ns: string, refs: readonly SessionRef[]): void => {
     const pruned = pruneManifest(
       env,
       manifest,
       ns,
       new Set(refs.map((r) => r.id)),
+      incompleteAgents,
     );
     manifest = pruned.manifest;
     result.cleaned += pruned.removed;
@@ -570,6 +575,23 @@ async function runSyncLocked(opts: SyncOptions): Promise<SyncResult> {
       ...pCtx,
     });
     try {
+      const transcript = prepareTranscript(ref);
+      const snapshot = {
+        transcriptMtimeMs: Math.round(ref.mtimeMs),
+        transcriptSizeBytes: ref.sizeBytes,
+        transcriptMD5:
+          ref.agent === 'codex' ? transcript.contentMD5 : undefined,
+      };
+      // Codex may compress an already uploaded rollout when archiving it.
+      // Refresh the disk snapshot without another PUT or changing uploadedAt.
+      if (ref.agent === 'codex' && !opts.sessionId) {
+        const previous = getUploadRecord(manifest, remoteProjectId, ref.id);
+        if (previous?.transcriptMD5 === transcript.contentMD5) {
+          manifest = recordUpload(env, manifest, { ...previous, ...snapshot });
+          result.skipped += 1;
+          return;
+        }
+      }
       const delta = sidecarDelta(
         manifest,
         remoteProjectId,
@@ -593,6 +615,7 @@ async function runSyncLocked(opts: SyncOptions): Promise<SyncResult> {
           }),
         remoteProjectId,
         delta,
+        transcript,
       );
 
       const syncItems = buildSyncItems(ref, outcome, deviceId, deviceName);
@@ -605,8 +628,7 @@ async function runSyncLocked(opts: SyncOptions): Promise<SyncResult> {
         uploadedAt: new Date().toISOString(),
         fileCount: outcome.fileCount,
         sizeBytes: outcome.sizeBytes,
-        transcriptMtimeMs: Math.round(ref.mtimeMs),
-        transcriptSizeBytes: ref.sizeBytes,
+        ...snapshot,
         sidecars: buildSidecarSnapshot(ref.sidecarFiles),
       });
       result.uploaded += 1;
@@ -625,13 +647,20 @@ async function runSyncLocked(opts: SyncOptions): Promise<SyncResult> {
   };
 
   if (config.mode === 'all') {
-    let refs = discoverAllSessions();
+    const target = opts.remoteProjectId;
+    let mappings = loadProjectMap(env);
+    if (target !== undefined && !Object.values(mappings).includes(target)) {
+      throw new Error(
+        `Unknown project ID "${target}" in ${env}. Run tanka-wm projects to list mapped projects.`,
+      );
+    }
+    let refs = discoverAllSessions(getCodexRefs());
 
     // Self-heal (full-scan runs only): if a mapped remote project was deleted
     // server-side, drop the stale mapping + its orphaned manifest shard so the
     // cwd is lazily re-created below. Gated on a non-empty, fully-paginated list
     // (an empty set means "couldn't validate", never "everything is gone").
-    if (!opts.cwd && !opts.sessionId) {
+    if (!opts.cwd && !opts.sessionId && target === undefined) {
       const knownRemoteIds = await fetchRemoteProjectIds(apiClient);
       if (knownRemoteIds.size > 0) {
         const dropped = pruneProjectMap(env, knownRemoteIds);
@@ -645,20 +674,32 @@ async function runSyncLocked(opts: SyncOptions): Promise<SyncResult> {
             );
           }
           manifest = loadManifest(env);
+          mappings = loadProjectMap(env);
         }
       }
     }
 
-    // Resolve remoteProjectId for each cwd (undefined = never synced)
+    // Use a consistent mapping for discovery, scoping and manifest cleanup.
     const remoteIdFor = (cwd: string): string | undefined =>
-      lookupRemoteProjectId(env, cwd);
+      mappings[foldPath(cwd)];
 
-    if (opts.cwd) {
-      const cwd = opts.cwd;
-      const ns = remoteIdFor(cwd) ?? syntheticCwdFor(cwd).id;
-      opts.onEvent?.({ phase: 'discover', project: ns });
-      refs = refs.filter((r) => r.cwd === cwd);
-      if (remoteIdFor(cwd)) pruneScope(ns, refs);
+    if (target !== undefined || opts.cwd || opts.sessionId) {
+      const project = target ?? (opts.cwd ? remoteIdFor(opts.cwd) : undefined);
+      opts.onEvent?.({
+        phase: 'discover',
+        project:
+          project ?? (opts.cwd ? syntheticCwdFor(opts.cwd).id : undefined),
+      });
+      // One remote project can own multiple cwds after a migration. Prune
+      // against the entire project before narrowing uploads to one directory.
+      if (project !== undefined) {
+        refs = refs.filter((r) => remoteIdFor(r.cwd) === project);
+        if (!opts.sessionId) pruneScope(project, refs);
+      }
+      if (opts.cwd) {
+        const cwd = foldPath(opts.cwd);
+        refs = refs.filter((r) => foldPath(r.cwd) === cwd);
+      }
     } else {
       opts.onEvent?.({ phase: 'discover' });
       const live = new Map<string, Set<string>>();
@@ -672,7 +713,12 @@ async function runSyncLocked(opts: SyncOptions): Promise<SyncResult> {
         }
         s.add(r.id);
       }
-      const reconciled = reconcileManifest(env, manifest, live);
+      const reconciled = reconcileManifest(
+        env,
+        manifest,
+        live,
+        incompleteAgents,
+      );
       manifest = reconciled.manifest;
       result.cleaned += reconciled.removed;
       if (reconciled.removed > 0) {
@@ -720,7 +766,9 @@ async function runSyncLocked(opts: SyncOptions): Promise<SyncResult> {
 
       let remoteId: string;
       try {
-        remoteId = await ensureRemoteProject(apiClient, env, cwd, displayName);
+        remoteId =
+          target ??
+          (await ensureRemoteProject(apiClient, env, cwd, displayName));
       } catch (e: unknown) {
         if (e instanceof TokenExpiredError) throw e;
         const msg = e instanceof Error ? e.message : String(e);
@@ -797,7 +845,10 @@ async function runSyncLocked(opts: SyncOptions): Promise<SyncResult> {
         project: project.remoteProjectId,
         ...pCtx,
       });
-      const refs = discoverSessionsForProject(cwdPaths);
+      const refs = discoverSessionsForProject(
+        cwdPaths,
+        cwdPaths.every(isScienceCwd) ? [] : getCodexRefs(),
+      );
       pruneScope(project.remoteProjectId, refs);
       const pending = opts.sessionId
         ? refs.filter((r) => r.id === opts.sessionId) // force-upload one session

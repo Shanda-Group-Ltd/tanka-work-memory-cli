@@ -1,7 +1,7 @@
-import { afterEach, beforeEach, test } from 'bun:test';
+import { afterEach, beforeEach, spyOn, test } from 'bun:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import * as os from 'node:os';
 import { join } from 'node:path';
 
 import { render } from 'ink-testing-library';
@@ -30,7 +30,7 @@ const API_ENV_VARS: Record<string, string> = {
   TANKA_API_URL_PROD: 'https://prod.test',
 };
 beforeEach(() => {
-  home = mkdtempSync(join(tmpdir(), 'wm-tui-render-'));
+  home = mkdtempSync(join(os.tmpdir(), 'wm-tui-render-'));
   process.env.TANKA_WM_HOME = home;
   for (const [k, v] of Object.entries(API_ENV_VARS)) process.env[k] = v;
 });
@@ -100,6 +100,9 @@ test('TankaConfigScreen mounts and renders the form fields', async () => {
 test('TankaConfigScreen lists the resolved Claude Code session dirs', async () => {
   const alt = join(home, 'alt-claude');
   mkdirSync(join(alt, 'projects'), { recursive: true });
+  mkdirSync(join(home, '.claude', 'projects'), { recursive: true });
+  const homeSpy = spyOn(os, 'homedir').mockReturnValue(home);
+  const previousDir = process.env.CLAUDE_CONFIG_DIR;
   process.env.CLAUDE_CONFIG_DIR = alt;
   try {
     const { lastFrame, unmount } = render(
@@ -116,7 +119,9 @@ test('TankaConfigScreen lists the resolved Claude Code session dirs', async () =
     assert.match(frame, /default/);
     unmount();
   } finally {
-    delete process.env.CLAUDE_CONFIG_DIR;
+    homeSpy.mockRestore();
+    if (previousDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = previousDir;
   }
 });
 

@@ -27,6 +27,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 
 import { TANKA_ENVS, type TankaEnv } from '../config/config';
+import { readSessionBytes } from '../discovery/session-file';
 import type { SessionRef, SidecarFile } from '../discovery/sessions';
 
 /**
@@ -173,17 +174,9 @@ function buildItem(
   };
 }
 
-function collectItems(
-  ref: SessionRef,
-  sidecars?: readonly SidecarFile[],
-): FileItem[] {
-  const items: FileItem[] = [];
-  items.push(buildItem(ref.id, 'transcript.jsonl', readFileSync(ref.path)));
-  for (const f of sidecars ?? ref.sidecarFiles) {
-    if (f.sizeBytes <= 0) continue;
-    items.push(buildItem(ref.id, f.relPath, readFileSync(f.absPath)));
-  }
-  return items;
+/** Compute Content-MD5 and length from exactly the bytes we will PUT. */
+export function prepareTranscript(ref: SessionRef): FileItem {
+  return buildItem(ref.id, 'transcript.jsonl', readSessionBytes(ref.path));
 }
 
 function groupIdFor(remoteProjectId: string): string {
@@ -312,8 +305,13 @@ export async function uploadSession(
   onProgress: (p: UploadProgress) => void,
   remoteProjectId: string,
   deltaSidecars?: readonly SidecarFile[],
+  preparedTranscript = prepareTranscript(ref),
 ): Promise<UploadOutcome> {
-  const items = collectItems(ref, deltaSidecars);
+  const items = [preparedTranscript];
+  for (const f of deltaSidecars ?? ref.sidecarFiles) {
+    if (f.sizeBytes <= 0) continue;
+    items.push(buildItem(ref.id, f.relPath, readFileSync(f.absPath)));
+  }
   const total = items.length;
   const groupId = groupIdFor(remoteProjectId);
   const targetMap = await applyUploadBatched(token, env, groupId, items);

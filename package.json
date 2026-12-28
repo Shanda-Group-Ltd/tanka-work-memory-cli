@@ -1,6 +1,6 @@
 {
   "name": "tanka-work-memory-cli",
-  "version": "1.6.1",
+  "version": "1.7.0",
   "private": true,
   "description": "tanka-wm — discover Claude Code / Codex coding-agent sessions per project and sync them to Tanka cloud storage. Distributed as a self-contained bun binary; bun is also the dev runtime.",
   "type": "module",
@@ -26,7 +26,7 @@
   "devDependencies": {
     "@biomejs/biome": "^2.4.16",
     "@types/bun": "^1.3.14",
-    "@types/node": "^20.11.0",
+    "@types/node": "^22.20.8",
     "@types/react": "^19.2.0",
     "ink-testing-library": "^4.0.0",
     "typescript": "^5.5.0"

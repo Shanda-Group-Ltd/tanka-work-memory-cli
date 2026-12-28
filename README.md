@@ -44,8 +44,9 @@ To change install dir: `TANKA_WM_INSTALL_DIR=/usr/local/bin curl ... | bash`
   backend API. CWDs are discovered by scanning the machine for coding-agent
   sessions.
 - Discover sessions: Claude Code (`~/.claude/projects/`), Codex
-  (`~/.codex/sessions/`), Cowork (`~/Library/Application Support/Claude/
-  local-agent-mode-sessions/`), claude-science (`~/.claude-science`, exported
+  (`~/.codex/sessions/` and `~/.codex/archived_sessions/`), Cowork
+  (`~/Library/Application Support/Claude/local-agent-mode-sessions/`),
+  claude-science (`~/.claude-science`, exported
   to a local cache before each sync; macOS/Linux only — each science project
   shows up as `claude-science://<org>/<proj>`).
 - Incremental sync — upload files to S3, then POST `/sync` to register with
@@ -55,6 +56,16 @@ To change install dir: `TANKA_WM_INSTALL_DIR=/usr/local/bin curl ... | bash`
   status, local transcript viewer, and config/cron modals.
 - Headless `tanka-wm sync` (the cron target) + cron install/remove.
 - Self-update from GitHub Releases (`tanka-wm update`).
+
+**Codex archives** — The next scheduled or manual `tanka-wm sync` backfills
+previously missed sessions in scope, regardless of age. In Select mode,
+add any missing working directories to a project first. Both stores support
+`.jsonl` and `.jsonl.zst`. The viewer and uploader decompress in memory, leaving
+local files untouched. If a session ID appears in both stores, the active copy
+wins. New uploads record a checksum so compression alone won't trigger another
+upload. Older records without a checksum may sync once more after compression.
+If a Codex transcript cannot be identified, sync reports the error, continues
+with readable sessions, and keeps Codex upload records until a complete scan.
 
 **Doesn't** (this tool is raw-session sync only)
 
@@ -117,6 +128,11 @@ tanka-wm update               # check for updates and install the latest version
 tanka-wm update --check       # check for updates without installing
 tanka-wm --version | --help
 ```
+
+In All mode, `tanka-wm sync <project>` accepts a remote project ID from
+`tanka-wm projects` and syncs all directories mapped to it in the current
+environment. An unknown ID fails without uploading anything. In Select mode
+you can also use the local project ID. Omit the argument to sync all projects.
 
 ### Merging projects (for AI agents)
 

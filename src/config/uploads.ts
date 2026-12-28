@@ -37,6 +37,8 @@ export interface UploadRecord {
   /** transcript mtime/size at upload time — the cheap change-detection signal */
   transcriptMtimeMs: number;
   transcriptSizeBytes: number;
+  /** Content-MD5 of the uploaded JSONL, for Codex compression changes. */
+  transcriptMD5?: string;
   /** per-sidecar mtime+size snapshot for fine-grained delta detection */
   sidecars?: Record<string, { mtimeMs: number; sizeBytes: number }>;
 }
@@ -110,12 +112,20 @@ export function loadManifest(env: TankaEnv): UploadManifest {
   return { version: 1, entries };
 }
 
+export function getUploadRecord(
+  manifest: UploadManifest,
+  projectId: string,
+  sessionId: string,
+): UploadRecord | undefined {
+  return manifest.entries[manifestKey(projectId, sessionId)];
+}
+
 export function isUploaded(
   manifest: UploadManifest,
   projectId: string,
   sessionId: string,
 ): boolean {
-  return Boolean(manifest.entries[manifestKey(projectId, sessionId)]);
+  return Boolean(getUploadRecord(manifest, projectId, sessionId));
 }
 
 /** Record a successful upload and persist the manifest. Returns the updated manifest. */
@@ -149,6 +159,7 @@ export function recordUpload(
  * set of sessions just discovered for `projectId`. Records under other projects
  * are left untouched — callers prune a project only after actually scanning it,
  * never inferring "gone" from a namespace that simply wasn't looked at this run.
+ * Keep records from incomplete scans until discovery can verify their absence.
  * Only the affected shard is rewritten (and removed if it empties out).
  */
 export function pruneManifest(
@@ -156,13 +167,18 @@ export function pruneManifest(
   manifest: UploadManifest,
   projectId: string,
   liveSessionIds: Iterable<string>,
+  incompleteAgents?: ReadonlySet<string>,
 ): { manifest: UploadManifest; removed: number } {
   const live =
     liveSessionIds instanceof Set ? liveSessionIds : new Set(liveSessionIds);
   const entries: Record<string, UploadRecord> = {};
   let removed = 0;
   for (const [key, rec] of Object.entries(manifest.entries)) {
-    if (rec.projectId === projectId && !live.has(rec.sessionId)) {
+    if (
+      rec.projectId === projectId &&
+      !live.has(rec.sessionId) &&
+      !incompleteAgents?.has(rec.agent)
+    ) {
       removed += 1;
       continue;
     }
@@ -237,12 +253,16 @@ export function reconcileManifest(
   env: TankaEnv,
   manifest: UploadManifest,
   live: Map<string, Set<string>>,
+  incompleteAgents?: ReadonlySet<string>,
 ): { manifest: UploadManifest; removed: number } {
   const entries: Record<string, UploadRecord> = {};
   const touched = new Set<string>();
   let removed = 0;
   for (const [key, rec] of Object.entries(manifest.entries)) {
-    if (live.get(rec.projectId)?.has(rec.sessionId)) {
+    if (
+      incompleteAgents?.has(rec.agent) ||
+      live.get(rec.projectId)?.has(rec.sessionId)
+    ) {
       entries[key] = rec;
     } else {
       removed += 1;
@@ -270,7 +290,7 @@ export function uploadStatus(
   projectId: string,
   ref: SessionRef,
 ): UploadStatusKind {
-  const rec = manifest.entries[manifestKey(projectId, ref.id)];
+  const rec = getUploadRecord(manifest, projectId, ref.id);
   if (!rec) return 'new';
   if (
     rec.transcriptMtimeMs !== Math.round(ref.mtimeMs) ||
@@ -292,7 +312,7 @@ export function sidecarDelta(
   sessionId: string,
   currentSidecars: readonly SidecarFile[],
 ): SidecarFile[] {
-  const rec = manifest.entries[manifestKey(projectId, sessionId)];
+  const rec = getUploadRecord(manifest, projectId, sessionId);
   const recorded = rec?.sidecars;
   if (!recorded) return [...currentSidecars];
   return currentSidecars.filter((f) => {

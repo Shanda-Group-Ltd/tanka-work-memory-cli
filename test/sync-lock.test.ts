@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, setSystemTime, test } from 'bun:test';
+import { Database } from 'bun:sqlite';
+import { afterEach, beforeEach, setSystemTime, spyOn, test } from 'bun:test';
 import assert from 'node:assert/strict';
 import {
   existsSync,
@@ -16,7 +17,7 @@ import {
   pruneProjectMap,
   recordProjectMapping,
 } from '../src/config/project-map';
-import { acquireSyncLock } from '../src/sync-lock';
+import { acquireScienceExportLock, acquireSyncLock } from '../src/sync-lock';
 
 let home: string;
 
@@ -61,17 +62,86 @@ test('a stale lock (dead pid) is stolen', () => {
   lock?.release();
 });
 
-test('a stale lock (timed out) is stolen even if pid looks alive', () => {
-  // Owned by our own (alive) pid, but mtime far in the past → exceeds STALE_MS.
-  writeFileSync(
-    syncLockPath(),
-    JSON.stringify({ pid: process.pid, startedAt: '2000-01-01T00:00:00.000Z' }),
-  );
+test('a second process cannot reclaim the same orphan during the pid check', () => {
+  const deadPid = 2 ** 30;
+  writeFileSync(syncLockPath(), JSON.stringify({ pid: deadPid }));
+  // Pause the first contender after it reads the orphan and before it can
+  // unlink anything. Force a competing process into that exact window.
+  const kill = process.kill;
+  let competitor: number | undefined;
+  const probe = spyOn(process, 'kill').mockImplementation((pid, signal) => {
+    if (pid === deadPid && signal === 0) {
+      const child = Bun.spawnSync(
+        [
+          process.execPath,
+          '-e',
+          `import { acquireSyncLock } from './src/sync-lock';
+           process.exit(acquireSyncLock() ? 10 : 0);`,
+        ],
+        {
+          cwd: join(import.meta.dir, '..'),
+          env: { ...process.env, TANKA_WM_HOME: home },
+        },
+      );
+      competitor = child.exitCode;
+    }
+    return kill(pid, signal);
+  });
+  try {
+    const lock = acquireSyncLock();
+    assert.ok(lock);
+    assert.equal(competitor, 0, 'the other process must skip recovery');
+    assert.equal(
+      JSON.parse(readFileSync(syncLockPath(), 'utf8')).pid,
+      process.pid,
+    );
+    lock.release();
+  } finally {
+    probe.mockRestore();
+  }
+});
+
+test('an interrupted recovery can be retried and does not block science export', () => {
+  const orphan = JSON.stringify({ pid: 2 ** 30 });
+  writeFileSync(syncLockPath(), orphan);
+  const db = new Database(`${syncLockPath()}.sqlite`);
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    assert.equal(acquireSyncLock(), null);
+    assert.equal(readFileSync(syncLockPath(), 'utf8'), orphan);
+    const science = acquireScienceExportLock();
+    assert.ok(science);
+    science.release();
+  } finally {
+    db.close();
+  }
+  const lock = acquireSyncLock();
+  assert.ok(lock);
+  lock.release();
+});
+
+test('a long-running holder retains its lock and releases it on completion', () => {
+  const lock = acquireSyncLock();
+  assert.ok(lock);
+  const longAgo = new Date('2000-01-01T00:00:00.000Z');
+  utimesSync(syncLockPath(), longAgo, longAgo);
+  try {
+    setSystemTime(new Date(Date.now() + 90 * 60 * 1000));
+    assert.equal(acquireSyncLock(), null);
+    lock.release();
+    assert.equal(existsSync(syncLockPath()), false);
+  } finally {
+    setSystemTime();
+  }
+});
+
+test('an abandoned incomplete lock can still be reclaimed', () => {
+  writeFileSync(syncLockPath(), 'incomplete');
   const longAgo = new Date('2000-01-01T00:00:00.000Z');
   utimesSync(syncLockPath(), longAgo, longAgo);
   const lock = acquireSyncLock();
-  assert.ok(lock, 'timed-out lock should be stolen');
-  lock?.release();
+  assert.ok(lock);
+  lock.release();
 });
 
 test('a fresh but empty lock file is NOT stolen (mid-creation window)', () => {
@@ -99,43 +169,15 @@ test('release only removes a lock we still own', () => {
   assert.equal(existsSync(syncLockPath()), true);
 });
 
-test('release abstains once the holder has run past STALE_MS (may have been stolen)', () => {
-  const lock = acquireSyncLock();
-  assert.ok(lock);
-  assert.equal(existsSync(syncLockPath()), true);
-  // Jump the clock 31 minutes forward (STALE_MS = 30 min). The holder must now
-  // treat its lock as possibly-stolen and NOT delete it — deleting could remove
-  // a new owner's lock (the non-atomic check-then-delete TOCTOU).
-  try {
-    setSystemTime(new Date(Date.now() + 31 * 60 * 1000));
-    lock?.release();
-    assert.equal(
-      existsSync(syncLockPath()),
-      true,
-      'overrun release must abstain from deleting',
-    );
-  } finally {
-    setSystemTime();
-  }
-});
-
-test('release abstains within the safety margin before STALE_MS (26 min < 30)', () => {
-  const lock = acquireSyncLock();
-  assert.ok(lock);
-  // 26 min: under STALE_MS (30) but past STALE_MS - margin (25). The safety
-  // margin must make release abstain here too, not just past 30 min — so a
-  // late-but-not-yet-stale holder can't delete a lock about to be stolen.
-  try {
-    setSystemTime(new Date(Date.now() + 26 * 60 * 1000));
-    lock?.release();
-    assert.equal(
-      existsSync(syncLockPath()),
-      true,
-      'release within the safety margin must abstain',
-    );
-  } finally {
-    setSystemTime();
-  }
+test('a late release cannot delete a replacement lock with the same pid', () => {
+  const old = acquireSyncLock();
+  assert.ok(old);
+  old.release();
+  const replacement = acquireSyncLock();
+  assert.ok(replacement);
+  old.release();
+  assert.equal(acquireSyncLock(), null);
+  replacement.release();
 });
 
 test('pruneProjectMap drops mappings whose remote id is gone, keeps the rest', () => {

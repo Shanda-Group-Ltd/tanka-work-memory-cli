@@ -269,7 +269,9 @@ Disable with `TANKA_WM_NO_AUTO_UPDATE=1`.
 | `~/.tanka-wm/project-map/<env>.json` | all-mode cwd→remoteProjectId mapping, one per env |
 | `~/.tanka-wm/schedule.json` | installed cron expr echo |
 | `~/.tanka-wm/claude_science_export/` | claude-science export cache (derived from the local science DB; safe to delete, rebuilt on next sync) |
+| `~/.tanka-wm/sync.lock` | owner of the current sync or migration |
 | `~/.tanka-wm/science-export.lock` | advisory lock held while the science export writes |
+| `~/.tanka-wm/*.lock.sqlite` | persistent files used to serialize lock acquisition and recovery. They contain no session data. |
 | `~/.tanka-wm/update-state.json` | auto-update throttle state |
 
 ## Notes

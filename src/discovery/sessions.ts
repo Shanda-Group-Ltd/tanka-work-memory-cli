@@ -1,12 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import {
-  closeSync,
-  openSync,
-  readdirSync,
-  readFileSync,
-  readSync,
-  statSync,
-} from 'node:fs';
+import { readdirSync, readFileSync, statSync } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
@@ -17,6 +10,8 @@ import {
   loadConfig,
 } from '../config/config';
 import { scienceExportDir } from '../config/paths';
+import { log } from '../log';
+import { readCodexHead, readHead, readSessionBytes } from './session-file';
 
 /**
  * Discover the raw coding-agent session files that touched a given project, so a caller can
@@ -33,8 +28,8 @@ import { scienceExportDir } from '../config/paths';
  * subdirectories. A session run in a subdirectory surfaces on its own — under that subdir's cwd —
  * not folded into an ancestor.
  *
- * Codex stores rollouts under ~/.codex/sessions/<date>/<rollout>.jsonl — no per-cwd dir to key on,
- * so we probe every rollout's head for session_meta.payload.{cwd,id} and keep the exact-cwd matches.
+ * Codex stores .jsonl and .jsonl.zst rollouts under ~/.codex/{sessions,archived_sessions}.
+ * Probe session_meta.payload.{cwd,id} since neither store has per-cwd directories.
  *
  * Claude Cowork (Claude Code running in a Claude Desktop sandbox) stores sessions under Claude
  * Desktop's appData dir (macOS ~/Library/Application Support, Windows %APPDATA%, Linux ~/.config)
@@ -111,10 +106,11 @@ export interface SessionRef {
   /** session/rollout id — the dedup key */
   id: string;
   agent: SessionAgent;
-  /** absolute path to the session .jsonl */
+  /** absolute path to the local transcript (.jsonl or .jsonl.zst) */
   path: string;
   /** cwd the session ran in (best-effort) */
   cwd: string;
+  /** On-disk size for change detection, including when the file is compressed. */
   sizeBytes: number;
   mtimeMs: number;
   /**
@@ -129,28 +125,6 @@ export interface SessionRef {
    * Empty when there's no sidecar dir (and always empty for Codex / Cowork).
    */
   sidecarFiles: SidecarFile[];
-}
-
-const HEAD_BYTES = 64 * 1024;
-
-function readHead(file: string): string {
-  let fd: number | null = null;
-  try {
-    fd = openSync(file, 'r');
-    const buf = Buffer.alloc(HEAD_BYTES);
-    const n = readSync(fd, buf, 0, HEAD_BYTES, 0);
-    return buf.subarray(0, n).toString('utf8');
-  } catch {
-    return '';
-  } finally {
-    if (fd !== null) {
-      try {
-        closeSync(fd);
-      } catch {
-        /* ignore */
-      }
-    }
-  }
 }
 
 function isDir(p: string): boolean {
@@ -514,30 +488,89 @@ function probeCodex(head: string): {
   return { cwd, id, meta };
 }
 
-function walkJsonl(root: string, maxDepth: number): string[] {
-  const out: string[] = [];
+// The picker, all-mode discovery and each select-mode project sweep the same
+// files. Reuse only the parsed metadata of unchanged rollouts across sweeps.
+interface CachedCodexProbe {
+  mtimeMs: number;
+  sizeBytes: number;
+  probe: ReturnType<typeof probeCodex>;
+}
+let codexProbes = new Map<string, CachedCodexProbe>();
+
+export function discoverCodexSessions(
+  onError: (message: string) => void = (message) =>
+    log('warn', 'discovery', message),
+): SessionRef[] {
+  const out = new Map<string, SessionRef>();
+  const next = new Map<string, CachedCodexProbe>();
+  const failed = (file: string, error: unknown) =>
+    onError(
+      `Cannot read Codex session data at ${file}: ${error instanceof Error ? error.message : String(error)}`,
+    );
   const walk = (dir: string, depth: number): void => {
-    if (depth > maxDepth) return;
+    if (depth > 4) return;
     let entries: string[];
     try {
       entries = readdirSync(dir);
-    } catch {
+    } catch (e) {
+      // Either top-level store may legitimately be absent. A failed traversal
+      // of an existing store cannot establish which sessions were deleted.
+      if (depth !== 0 || (e as NodeJS.ErrnoException).code !== 'ENOENT')
+        failed(dir, e);
       return;
     }
     for (const e of entries) {
+      if (e.startsWith('._')) continue;
       const p = path.join(dir, e);
       let st: ReturnType<typeof statSync>;
       try {
         st = statSync(p);
-      } catch {
+      } catch (err) {
+        failed(p, err);
         continue;
       }
-      if (st.isDirectory()) walk(p, depth + 1);
-      else if (e.endsWith('.jsonl')) out.push(p);
+      if (st.isDirectory()) {
+        walk(p, depth + 1);
+        continue;
+      }
+      if (!st.isFile() || !(e.endsWith('.jsonl') || e.endsWith('.jsonl.zst')))
+        continue;
+      const { mtimeMs, size: sizeBytes } = st;
+      const cached = codexProbes.get(p);
+      let probe: CachedCodexProbe['probe'];
+      try {
+        probe =
+          cached?.mtimeMs === mtimeMs && cached.sizeBytes === sizeBytes
+            ? cached.probe
+            : probeCodex(readCodexHead(p, sizeBytes));
+      } catch (err) {
+        failed(p, err);
+        continue;
+      }
+      if (!probe.id || !probe.cwd) {
+        failed(p, 'missing session id or cwd');
+        continue;
+      }
+      next.set(p, { mtimeMs, sizeBytes, probe });
+      if (out.has(probe.id)) continue;
+      out.set(probe.id, {
+        id: probe.id,
+        agent: 'codex',
+        path: p,
+        cwd: path.resolve(probe.cwd),
+        sizeBytes,
+        mtimeMs,
+        meta: probe.meta,
+        sidecarFiles: [],
+      });
     }
   };
-  walk(root, 0);
-  return out;
+  // During archiving the same id can appear in both places. Prefer the live copy.
+  const root = path.join(os.homedir(), '.codex');
+  walk(path.join(root, 'sessions'), 0);
+  walk(path.join(root, 'archived_sessions'), 0);
+  codexProbes = next;
+  return [...out.values()];
 }
 
 /**
@@ -793,6 +826,7 @@ export function countScienceSessions(
  */
 export function discoverSessionsForProject(
   cwds: readonly string[],
+  codexSessions?: readonly SessionRef[],
 ): SessionRef[] {
   const out: SessionRef[] = [];
   const seen = new Set<string>();
@@ -879,31 +913,8 @@ export function discoverSessionsForProject(
   }
 
   // ── Codex ────────────────────────────────────────────────
-  const cxRoot = path.join(os.homedir(), '.codex', 'sessions');
-  if (isDir(cxRoot)) {
-    for (const fp of walkJsonl(cxRoot, 4)) {
-      let st: ReturnType<typeof statSync>;
-      try {
-        st = statSync(fp);
-      } catch {
-        continue;
-      }
-      const probed = probeCodex(readHead(fp));
-      // Exact-only, like Claude: a rollout counts iff its cwd is a root itself (or one of its
-      // worktrees), never a root's subdirectory.
-      if (probed.id && cwdEqualsAny(probed.cwd, roots)) {
-        add({
-          id: probed.id,
-          agent: 'codex',
-          path: fp,
-          cwd: path.resolve(probed.cwd),
-          sizeBytes: st.size,
-          mtimeMs: st.mtimeMs,
-          meta: probed.meta,
-          sidecarFiles: [],
-        });
-      }
-    }
+  for (const ref of codexSessions ?? discoverCodexSessions()) {
+    if (cwdEqualsAny(ref.cwd, roots)) add(ref);
   }
 
   // ── Claude Cowork ────────────────────────────────────────
@@ -974,7 +985,7 @@ export function countSessionsForProject(cwds: readonly string[]): number {
 /** Read a session .jsonl (or sidecar file) from disk; '' on any error. */
 export function readSessionFile(absPath: string): string {
   try {
-    return readFileSync(absPath, 'utf8');
+    return readSessionBytes(absPath).toString('utf8');
   } catch {
     return '';
   }
@@ -1012,7 +1023,9 @@ export interface ScannedCwd {
  * projects" flow. Cheap by design: one cwd-probe per Claude Code project dir
  * (all files in a dir share a cwd), not one probe per file.
  */
-export function scanSessionCwds(): ScannedCwd[] {
+export function scanSessionCwds(
+  codexSessions: readonly SessionRef[] = discoverCodexSessions(),
+): ScannedCwd[] {
   const out: ScannedCwd[] = [];
 
   // Claude Code — one dir per cwd, swept across every resolved root (see
@@ -1055,20 +1068,15 @@ export function scanSessionCwds(): ScannedCwd[] {
   for (const { cwd, ids } of ccCounts.values())
     out.push({ cwd, agent: 'claude-code', sessionCount: ids.size });
 
-  // Codex — sessions scattered by date; tally by probed cwd
-  const cxRoot = path.join(os.homedir(), '.codex', 'sessions');
-  if (isDir(cxRoot)) {
-    const counts = new Map<string, number>();
-    for (const fp of walkJsonl(cxRoot, 4)) {
-      const probed = probeCodex(readHead(fp));
-      if (probed.cwd) {
-        const c = path.resolve(probed.cwd);
-        counts.set(c, (counts.get(c) ?? 0) + 1);
-      }
-    }
-    for (const [cwd, sessionCount] of counts)
-      out.push({ cwd, agent: 'codex', sessionCount });
+  // Count the same unique rollouts that a project sync would discover.
+  const codexCounts = new Map<string, ScannedCwd>();
+  for (const { cwd } of codexSessions) {
+    const key = foldPath(cwd);
+    const entry = codexCounts.get(key);
+    if (entry) entry.sessionCount++;
+    else codexCounts.set(key, { cwd, agent: 'codex', sessionCount: 1 });
   }
+  out.push(...codexCounts.values());
 
   // Cowork — anchor on the metadata's userSelectedFolders. Deliberately NO ~/Claude catch-all here
   // (unlike discoverSessionsForProject): this is reverse inference (session → cwd) with no
@@ -1167,11 +1175,13 @@ export function foldWorktreesToOwner(
  * (foldWorktreesToOwner), so a repo's worktrees group under one directory entry
  * rather than scattering across the list.
  */
-export function discoverAllSessions(): SessionRef[] {
-  const cwds = scanSessionCwds().map((s) => s.cwd);
+export function discoverAllSessions(
+  codexSessions: readonly SessionRef[] = discoverCodexSessions(),
+): SessionRef[] {
+  const cwds = scanSessionCwds(codexSessions).map((s) => s.cwd);
   cwds.push(path.join(os.homedir(), 'Claude')); // Cowork catch-all for folder-less sessions
   cwds.push(...scienceExportCwds()); // exported claude-science projects (each its own cwd)
-  const refs = discoverSessionsForProject(cwds).filter(
+  const refs = discoverSessionsForProject(cwds, codexSessions).filter(
     (r) => !isIgnoredCwd(r.cwd),
   );
   return foldWorktreesToOwner(refs, gitWorktreesFor);
